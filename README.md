@@ -1,87 +1,38 @@
-# CUPS-docker - CUPS on a Container
+# Infra7 CUPS Container (`infra7/cups`)
 
-Run a CUPS instance (in proxy mode or full-server mode) on a container.
+A hardened, modern CUPS container designed for two clear use cases:
+1. **Print Proxy (`proxy` variant):** A lightweight bridge to expose legacy or network printers over IPP/AirPrint, centralize print queues, or isolate print traffic.
+2. **Embedded Print Server (`full` variant):** A complete print server with USB passthrough, Avahi/mDNS discovery, D-Bus, HPLIP, and an extensive collection of printer drivers.
 
-Container packages are available from Docker Hub and Github Container Registry (ghcr.io)
-  - Docker Hub Image: `infra7/cups`
-  - GHCR Image: `ghcr.io/infra7ti/cups`
+Available on Docker Hub: `infra7/cups`
 
-## Usage
+---
 
-- Quick start with default parameters (full server mode):
-```bash
-mkdir -p ./config/{avahi,cups}
+## Image Variants
 
-docker run -d \
-  --name cups \
-  --ulimit nofile=65535:65535 \
-  -p 631:631 \
-  infra7/cups
-```
+| Tag | Variant | Included Components | Best For |
+| :--- | :--- | :--- | :--- |
+| `latest`, `<version>` | **Full** | `cups`, `cups-filters`, `avahi-daemon`, `dbus`, `hplip`, `printer-driver-all`, `foomatic-db`, `openprinting-ppds` | Direct USB printers, embedded print appliances (e.g., Raspberry Pi), and environments requiring local PPD/driver rendering. |
+| `latest-proxy`, `<version>-proxy` | **Proxy** | `cups`, `cups-filters` | Relaying jobs to IPP/network printers, AirPrint bridging, and minimal-footprint deployments. |
 
-- Customizing your container (full server mode):
-```bash
-mkdir -p ./config/{avahi,cups}
+---
 
-docker run -d \
-  --name cups \
-  --restart unless-stopped \
-  --ulimit nofile=65535:65535 \
-  --device /dev/bus/usb \
-  -e TZ="America/Sao_Paulo" \
-  -e CUPSADMIN=joe \
-  -e CUPSPASSWORD=JoEpaS$w0rD \
-  -e START_DBUS_DAEMON=ON \
-  -e START_AVAHI_DAEMON=ON \
-  -v ./config/cups/:/etc/cups/ \
-  -v ./config/avahi/:/etc/avahi/ \
-  -p 631:631 \
-  infra7/cups
-```
-> Note: Using docker secrets (see ENV variables below) and changing the default username and password is highly recommended.
+## Deployment Examples
 
-### Parameters and defaults
-- `--port` -> default cups network port `631:631`. Change not recommended unless you know what you're doing
-- `--ulimit` -> specify the user limits for cups process: for example, to set nofile pass `nofile=65535:65535`.
+### 1. Print Proxy Mode (`docker-compose.yml`)
+Minimal setup using Docker Secrets for administrative credentials and persistent configuration storage:
 
-#### Optional parameters
-- `--name` -> whatever you want to call your docker image. using `cups` in the example above.
-- `--device` -> used to give docker access to USB printer. Default passes the whole USB bus `/dev/bus/usb`, in case you change the USB port on your device later. change to specific USB port if it will always be fixed, for eg. `/dev/bus/usb/001/005`.
-- `-v|--volume` -> adds a persistent volume for CUPS config files if you need to migrate or start a new container with the same settings
-
-Environment variables that can be changed to suit your needs, use the `-e` tag
-| Parameter          | Default                    | Type    | Description                                  |
-| ------------------ | -------------------------- | ------- | -------------------------------------------- |
-| TZ                 | "Etc/UTC"                  | string  | Time zone of your server                     |
-| CUPSADMIN          | admin                      | string  | Name of the admin user for server            |
-| CUPSPASSWORD       | \_\_cUPsPassw0rd\_\_       | string  | Password for server admin                    |
-| CUPSADMINFILE      | /run/secrets/cups_admin    | string  | Filename storing admin username on container |
-| CUPSPASSWORDFILE   | /run/secrets/cups_password | string  | Filename storing admin password on container |
-| CUPSERRORLOG       | /dev/stderr                | string  | Where to write error_log content             |
-| START_DBUS_DAEMON  | OFF                        | boolean | Whether starts dbus-daemon with container    |
-| START_AVAHI_DAEMON | OFF                        | boolean | Whether starts avahi-daemon with container   |
-
-### With docker-compose
 ```yaml
-name: printing
+name: cups-proxy
 
 services:
-  cupsd:
-    environment:
-      CUPSADMINFILE: /run/secrets/cups_admin
-      CUPSPASSWORDFILE: /run/secrets/cups_password
-      START_DBUS_DAEMON: ON
-      START_AVAHI_DAEMON: ON
-    healthcheck:
-      interval: 10s
-      retries: 5
-      start_period: 5s
-      timeout: 5s
-    image: infra7/cups:latest
-    ports:
-      - 631:631
-      - 5353:5353/udp
+  cups:
+    image: infra7/cups:latest-proxy
     restart: unless-stopped
+    environment:
+      TZ: America/Sao_Paulo
+    ports:
+      - "631:631"
     secrets:
       - cups_admin
       - cups_password
@@ -90,29 +41,84 @@ services:
         soft: 65536
         hard: 65536
     volumes:
-      - ${PWD}/config/cups/:/etc/cups/
-      - ${PWD}/config/avahi/:/etc/avahi/
-
-networks:
-  default:
-    name: printing
+      - ./config/cups:/etc/cups
 
 secrets:
   cups_admin:
-    file: ${PWD}/secrets/cups_admin
+    file: ./secrets/cups_admin
   cups_password:
-    file: ${PWD}/secrets/cups_password
+    file: ./secrets/cups_password
 ```
 
-## Server Administration
-You should now be able to access CUPS admin server using the IP address of your headless computer/server 
-http://192.168.xxx.xxx:631, or whatever.
+### 2. Embedded Print Server Mode (`docker-compose.yml`)
+Full setup with USB hardware passthrough, mDNS/AirPrint discovery (`avahi-daemon`), and `dbus`:
 
-If your server has avahi-daemon/mdns running you can use the hostname, ie: http://printer.local:631. 
-(IP and hostname will vary, these are just examples)
+```yaml
+name: cups-server
 
-If you are running this on your PC, i.e. not on a headless server, you should be able to log in on http://localhost:631
+services:
+  cups:
+    image: infra7/cups:latest
+    restart: unless-stopped
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    environment:
+      TZ: America/Sao_Paulo
+      START_DBUS_DAEMON: "ON"
+      START_AVAHI_DAEMON: "ON"
+    ports:
+      - "631:631"
+      - "5353:5353/udp"
+    secrets:
+      - cups_admin
+      - cups_password
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - ./config/cups:/etc/cups
+      - ./config/avahi:/etc/avahi
 
-## Thanks
-This project originated as a fork of earlier work by:
-**Anujdatar**: [https://github.com/anujdatar/cups-docker](anujdatar/cups-docker)
+secrets:
+  cups_admin:
+    file: ./secrets/cups_admin
+  cups_password:
+    file: ./secrets/cups_password
+```
+
+Before starting either stack, create your credential files:
+```bash
+mkdir -p ./secrets
+echo 'admin' > ./secrets/cups_admin
+echo 'YourStrongPassword' > ./secrets/cups_password
+chmod 600 ./secrets/cups_*
+```
+
+> **Note:** Credentials are read exclusively from secret files (`CUPSADMINFILE` / `CUPSPASSWORDFILE`). If omitted, CUPS starts without an administrative account and Web UI administration remains locked.
+
+---
+
+## Configuration Reference
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CUPSADMINFILE` | `/run/secrets/cups_admin` | Path to the file containing the admin username. |
+| `CUPSPASSWORDFILE` | `/run/secrets/cups_password` | Path to the file containing the admin password. |
+| `CUPSERRORLOG` | `stderr` | Log destination (`stderr`, `syslog`, or an absolute file path). |
+| `CUPS_SERVER_ALIAS` | `*` | Allowed `Host` header values (`ServerAlias` in `cupsd.conf`). |
+| `CUPS_DEFAULT_ENCRYPTION` | `IfRequested` | TLS policy (`IfRequested`, `Required`, or `Never`). |
+| `START_DBUS_DAEMON` | `OFF` | Enable `dbus-daemon` inside the container (`ON` / `OFF`). |
+| `START_AVAHI_DAEMON` | `OFF` | Enable `avahi-daemon` for mDNS/AirPrint discovery (`ON` / `OFF`). |
+| `TZ` | `Etc/UTC` | Container timezone. |
+| `HOME` | `/tmp` | Writable home directory for auxiliary processes. |
+
+---
+
+## Web Administration
+
+Access the CUPS Web UI at `https://<server-ip>:631` (or `http://<server-ip>:631`, which automatically upgrades to TLS for administrative routes).
+
+## Credits
+
+Originally inspired by [anujdatar/cups-docker](https://github.com).
