@@ -1,6 +1,24 @@
 #!/bin/sh
+# @file: healthcheck
+# @brief: Healthcheck script for Infra7 CUPS container
+#
+# SPDX-FileCopyrightText: 2024-2026 Infra7 Serviços em TI
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-wget -nv -t1 \
-  --spider http://localhost:631/printers/ \
-  || exit 1 \
-  && exit 0
+set -eu
+
+ENDPOINT="localhost:631"
+
+if command -v lpstat >/dev/null 2>&1; then
+    lpstat -r >/dev/null 2>&1
+elif command -v curl >/dev/null 2>&1; then
+    curl -fsSk https://${ENDPOINT}/ >/dev/null 2>&1 \
+      || curl -fsS http://${ENDPOINT}/ >/dev/null 2>&1
+elif command -v wget >/dev/null 2>&1; then
+    wget -q --spider --no-check-certificate https://${ENDPOINT}/ >/dev/null 2>&1 \
+        || wget -q --spider http://${ENDPOINT}/ >/dev/null 2>&1
+elif command -v nc >/dev/null 2>&1; then
+    nc -vz "${ENDPOINT%:*}" "${ENDPOINT#*:}" >/dev/null 2>&1
+else
+    exit 1
+fi

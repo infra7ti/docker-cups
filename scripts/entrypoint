@@ -11,122 +11,206 @@ export PATH=/usr/local/sbin:/usr/local/bin:${PATH}
 set -eu
 exec 3>/dev/stdout
 
-# -- Functions -----------------------------------------------------------------
+# -- Entrypoint Functions ---------------------------------------------------------
 
-__failure () { printf >&2 "\e[0;31mERROR:\e[0;38m ${*}"; }
-__success () { printf >&1 "\e[0;32mDONE:\e[0;38m ${*}"; }
-__warning () { printf >&1 "\e[0;33mWARN:\e[0;38m ${*}"; }
-__notice () { printf >&1 "\e[0;34mNOTICE:\e[0;38m ${*}"; }
-__debug () { printf >&1 "\e[0;35mDEBUG:\e[0;38m ${*}"; }
-__info () { printf >&1 "\e[0;34mINFO:\e[0;38m ${*:1}"; }
+# Message helpers
+__failure () { printf >&2 "\e[0;31mERROR:\e[0;38m %b" "${*}"; }
+__success () { printf >&1 "\e[0;32mDONE:\e[0;38m %b" "${*}"; }
+__warning () { printf >&2 "\e[0;33mWARN:\e[0;38m %b" "${*}"; }
+__notice  () { printf >&1 "\e[0;34mNOTICE:\e[0;38m %b" "${*}"; }
+__debug   () { printf >&1 "\e[0;35mDEBUG:\e[0;38m %b" "${*}"; }
+__info    () { printf >&1 "\e[0;34mINFO:\e[0;38m %b" "${*}"; }
 
-abort () {
-    errno=${?}
-    echo
-    __failure $"An error occurred (code: ${errno}).\n"
-    __info $"Press CTRL+C to exit build now.\n"
-    sleep 10 && __failure $"Exiting this build.\n" && exit ${errno}
+# Returns an error code, then trap a failure
+__abort () {
+    local errno=${1:-1}
+    shift || true
+    [ $# -gt 0 ] && __failure "${*}\n"
+    __failure "An error occurred (code: ${errno}). Exiting now.\n"
+    exit "${errno}"
 }
 
 # finds and runs the executable shell-scripts in entrypoint directory
 _run_scripts() {
     local _dir=/etc/entrypoint.d
-    local _files="find ${_dir} -mindepth 1 -maxdepth 1 -type f -print -quit"
+    [ -d "${_dir}" ] || return 0
 
-    if $(${_files} 2>/dev/null | read v); then
-        find -L ${_dir} -type f -print | sort -V | \
-          while read -r _script; do
-              if head -1 ${_script} | egrep -sq '^#\!.*/[ba]*sh'; then
-                  if [ -x "${_script}" ]; then
-                      __info $(printf $"Launching shell-script: '%s'\n" "${_script}")
-                      "${_script}"
-                  else
-                      __warning $(printf $"Ignoring non-executable script:' %s'\n" "${_script}")
-                  fi
+    find -L "${_dir}" -mindepth 1 -maxdepth 1 -type f -print | sort -V | \
+      while IFS= read -r _script; do
+          if head -n 1 "${_script}" | grep -Eq '^#!.*/(ba)?sh'; then
+              if [ -x "${_script}" ]; then
+                  __info "Launching shell-script: '${_script}'\n"
+                  "${_script}"
               else
-	          __warning $(printf $"Ignoring non shell-script: '%s'\n" "${_script}")
+                  __warning "Ignoring non-executable script: '${_script}'\n"
               fi
-          done
-    fi
+          else
+              __warning "Ignoring non shell-script: '${_script}'\n"
+          fi
+      done
 }
 
+# runs an command executable
 _run() {
-    local cmd=${@:-}
-
-    # Validate cmd passed for security
-    prog=$(which $(basename ${cmd//\ *}) 2>/dev/null)
-    test -z ${prog} && abort $? "Command not found: '${cmd//\ *}'. Exiting."
-    test -x ${prog} || abort $? "Not executable: '${prog}'. Exiting."
-
-    dbg_msg=
-    if [ ${DEBUG:-0} -gt 0 ]; then
-        dbg_msg="\nDEBUG: Command was terminated: ${cmd} (exit code=$?)"
+    if [ $# -eq 0 ]; then
+        __abort 1 "No command specified. Exiting."
     fi
-    precmd="trap 'kill -0 $$; /bin/echo -ne ${dbg_msg}' EXIT"
-    exec -- /bin/sh -c "${precmd}; ${cmd}"
+
+    local prog
+    prog="$(command -v "$1" 2>/dev/null || true)"
+    [ -z "${prog}" ] && __abort 127 "Command not found: '$1'. Exiting."
+    [ -x "${prog}" ] || __abort 126 "Not executable: '${prog}'. Exiting."
+
+    exec -- "$@"
 }
 
-# -- Main ----------------------------------------------------------------------
+# -- Configuration Functions ---------------------------------------------------
 
-# Default variables values
-: ${CUPSADMIN:="admin"}
-: ${CUPSPASSWORD:="__cUPsPassw0rd__"}
-: ${CUPSADMINFILE:="/run/secrets/cups_admin"}
-: ${CUPSPASSWORDFILE:="/run/secrets/cups_password"}
-: ${CUPSERRORLOG:="/dev/stderr"}
-: ${TZ:="Etc/UTC"}
+function restore_cups_config() {
+    if [ ! -f /etc/cups/cupsd.conf ]; then
+        cp -a /etc/cups~/. /etc/cups/
+        chown -R root:lp /etc/cups/
+        find /etc/cups -type d -exec chmod 0755 {} +
+        find /etc/cups -type f -exec chmod 0640 {} +
+        [ -d /etc/cups/ssl ] && chmod 0700 /etc/cups/ssl
+    fi
+}
 
-# Load secrets
-test -f ${CUPSADMINFILE} && CUPSADMIN=$(< ${CUPSADMINFILE})
-test -f ${CUPSPASSWORDFILE} && CUPSPASSWORD=$(< ${CUPSPASSWORDFILE})
+function setup_container_accounts() {
+    if [ -r "${CUPSADMINFILE}" ] && [ -r "${CUPSPASSWORDFILE}" ]; then
+        CUPSADMIN="$(tr -d '\r\n' < "${CUPSADMINFILE}")"
+        CUPSPASSWORD="$(tr -d '\r\n' < "${CUPSPASSWORDFILE}")"
 
-if ! id -u ${CUPSADMIN} &>/dev/null; then
-    # Create user and password
-    useradd -r -G lpadmin -M ${CUPSADMIN} && \
-        echo ${CUPSADMIN}:${CUPSPASSWORD} | chpasswd
-fi
+        if [ -z "${CUPSADMIN}" ] || [ -z "${CUPSPASSWORD}" ]; then
+            __failure "Secret files cannot be empty.\n"
+            exit 1
+        fi
 
-# Restore default cups config in case user does not have any
-if [ ! -f /etc/cups/cupsd.conf ]; then
-    cp -rpn /etc/cups~/* /etc/cups/
-fi
+        if ! id -u "${CUPSADMIN}" >/dev/null 2>&1; then
+            useradd -r -G lpadmin -M -s /usr/sbin/nologin "${CUPSADMIN}"
+        fi
 
-# Set the error log
-sed -i "s|^ErrorLog.*|ErrorLog ${CUPSERRORLOG}|g" /etc/cups/cups-files.conf
+        printf '%s:%s\n' "${CUPSADMIN}" "${CUPSPASSWORD}" | chpasswd
+        unset CUPSADMIN CUPSPASSWORD
+    elif [ "$(echo "${CUPS_DISABLE_AUTH}" | tr '[:lower:]' '[:upper:]')" != "ON" ]; then
+        __warning "Secret files not found or not readable (${CUPSADMINFILE}, ${CUPSPASSWORDFILE}).\n"
+        __warning "No administrative user was configured. Web UI administration will remain inaccessible.\n"
+    fi
+}
 
-# Default services toggle
+function setup_cups_logs() {
+    # Set the error log
+    case "${CUPSERRORLOG}" in
+        stderr|syslog|/*) sed -i "s|^ErrorLog.*|ErrorLog ${CUPSERRORLOG}|g" /etc/cups/cups-files.conf ;;
+        *)  __failure "Invalid CUPSERRORLOG path: '${CUPSERRORLOG}'\n"; exit 1 ;;
+    esac
+}
+
+function setup_cups_server_alias() {
+    # Set the server alias
+    case "${CUPS_SERVER_ALIAS}" in
+        *$'\n'*|*$'\r'*)
+            __abort 1 "Invalid CUPS_SERVER_ALIAS value."
+            ;;
+        *)
+            sed -i '/^ServerAlias/d' /etc/cups/cupsd.conf
+            echo "ServerAlias ${CUPS_SERVER_ALIAS}" >> /etc/cups/cupsd.conf
+            ;;
+    esac
+}
+
+function setup_cups_encryption() {
+    # Set encryption policy (IfRequested | Required | Never)
+    case "${CUPS_DEFAULT_ENCRYPTION}" in
+        IfRequested|Required|Never)
+            sed -i '/^DefaultEncryption/d' /etc/cups/cupsd.conf
+            echo "DefaultEncryption ${CUPS_DEFAULT_ENCRYPTION}" >> /etc/cups/cupsd.conf
+            ;;
+        *)
+            __abort 1 "Invalid CUPS_DEFAULT_ENCRYPTION value: '${CUPS_DEFAULT_ENCRYPTION}'
+                (use IfRequested, Required, or Never)."
+            ;;
+    esac
+}
+
+function setup_cups_authentication() {
+    # Disable internal CUPS authentication when delegated to an external SSO proxy (e.g. Authelia)
+    if [ "$(echo "${CUPS_DISABLE_AUTH}" | tr '[:lower:]' '[:upper:]')" = "ON" ]; then
+        __warning "Internal CUPS authentication disabled (CUPS_DISABLE_AUTH=ON).
+            Ensure CUPS port 631 is NOT exposed directly!\n"
+        sed -i -E '/^[[:space:]]*(AuthType|Require)[[:space:]]+/d' /etc/cups/cupsd.conf
+    fi
+}
+
+function start_auxiliary_daemons() {
+    # Start D-Bus if requested
+    if [ "$(echo "${START_DBUS_DAEMON}" | tr '[:lower:]' '[:upper:]')" = "ON" ]; then
+        if [ -x /usr/bin/dbus-daemon ]; then
+            mkdir -p /run/dbus /var/run/dbus
+            dbus-daemon --system --fork
+            __info "D-Bus daemon started successfully.\n"
+        fi
+    fi
+
+    # Start Avahi if requested
+    if [ "$(echo "${START_AVAHI_DAEMON}" | tr '[:lower:]' '[:upper:]')" = "ON" ]; then
+        if [ -x /usr/sbin/avahi-daemon ]; then
+            mkdir -p /run/avahi-daemon /var/run/avahi-daemon
+            avahi-daemon -D
+            __info "Avahi daemon started successfully.\n"
+        fi
+    fi
+}
+
+
+# -- Main Script ---------------------------------------------------------------
+
+# Default container variables
+: "${HOME:=/tmp}"
+: "${TZ:=Etc/UTC}"
+
+# Default CUPS settings values
+: "${CUPSERRORLOG:=stderr}"
+: "${CUPSADMINFILE:=/run/secrets/cups_admin}"
+: "${CUPSPASSWORDFILE:=/run/secrets/cups_password}"
+: "${CUPS_DEFAULT_ENCRYPTION:=IfRequested}"
+: "${CUPS_DISABLE_AUTH:=OFF}"
+: "${CUPS_SERVER_ALIAS:=*}"
+
+# Default services toggles
 : ${START_DBUS_DAEMON:="OFF"}
 : ${START_AVAHI_DAEMON:="OFF"}
 
-# Start D-Bus if requested
-if [ "$(echo "${START_DBUS_DAEMON}" | tr '[:lower:]' '[:upper:]')" = "ON" ]; then
-    if [ -x /usr/bin/dbus-daemon ]; then
-        mkdir -p /run/dbus /var/run/dbus
-        dbus-daemon --system --fork
-        __info "D-Bus daemon started successfully.\n"
-    fi
+export HOME TZ
+
+# Read credentials from secrets and setup container accounts
+setup_container_accounts
+
+# Restore default cups config in case user does not have any
+restore_cups_config
+
+# Setup CUPS daemon
+setup_cups_logs
+setup_cups_authentication
+setup_cups_encryption
+setup_cups_server_alias
+
+# Start auxiliary daemons (D-Bus/Avahi)
+start_auxiliary_daemons
+
+# Default CMD if none provided
+if [ $# -eq 0 ]; then
+    set -- /usr/sbin/cupsd -f
 fi
 
-# Start Avahi if requested
-if [ "$(echo "${START_AVAHI_DAEMON}" | tr '[:lower:]' '[:upper:]')" = "ON" ]; then
-    if [ -x /usr/sbin/avahi-daemon ]; then
-        mkdir -p /run/avahi-daemon /var/run/avahi-daemon
-        avahi-daemon -D
-        __info "Avahi daemon started successfully.\n"
-    fi
-fi
-
-# The default CMD for this entrypoint is bash
-CMD=${@:-bash}
-
-case "${CMD}" in
+case "$1" in
     *[abkz]sh)
-	__info $(printf $"Starting the fallback shell: '%s' ...\n" "${CMD}")
-        _run "${CMD}"
-    ;;
+        __info "Starting the fallback shell: '$1' ...\n"
+        _run "$@"
+        ;;
     *)
         _run_scripts
-	__info $(printf $"Starting command: '%s' ...\n" "${CMD}")
-        _run "${CMD}"
-    ;;
+        __info "Starting command: '$*' ...\n"
+        _run "$@"
+        ;;
 esac
